@@ -144,15 +144,10 @@ sensor:
       float rh_sen = id(sen55_humidity).get_raw_state();
       float t_scd = id(scd40_temperature).state;
       float rh_scd = id(scd40_humidity).state;
-      // SCD40 RH belongs to the chip's own temperature, before the offset
-      float t_scd_chip = id(scd40_temperature).get_raw_state();
 
       // Ensure all sensors are actively broadcasting valid numbers
       if (std::isnan(t_room) || std::isnan(t_sen) || std::isnan(rh_sen) || std::isnan(t_scd) || std::isnan(rh_scd)) {
         return NAN;
-      }
-      if (std::isnan(t_scd_chip)) {
-        t_scd_chip = t_scd;
       }
 
       // Calculate Saturation Vapor Pressures (Magnus formula, coefficients
@@ -160,7 +155,7 @@ sensor:
       // prefactor cancels and is omitted.
       float mag_room = expf((17.625 * t_room) / (243.04 + t_room));
       float mag_sen = expf((17.625 * t_sen) / (243.04 + t_sen));
-      float mag_scd = expf((17.625 * t_scd_chip) / (243.04 + t_scd_chip));
+      float mag_scd = expf((17.625 * t_scd) / (243.04 + t_scd));
 
       // Same SEN55 humidity correction as Core.yaml's SEN55 Humidity filter
       float mag_sen_raw = expf((17.625 * t_sen_raw) / (243.04 + t_sen_raw));
