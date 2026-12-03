@@ -784,11 +784,10 @@ button:
     id: calibrate_scd40_420_legacy
     disabled_by_default: true
     on_press:
+      # Stable never refused a press, so wait out busy scripts
+      - script.wait: setCo2AutoCalibration
+      - script.wait: co2_forced_calibration
       - lambda: |-
-          if (id(co2_forced_calibration).is_running() || id(setCo2AutoCalibration).is_running()) {
-            id(co2_calibration_result).publish_state("Not calibrated: the sensor is busy");
-            return;
-          }
           id(co2_recent).fill(NAN);
           id(co2_forced_calibration).execute(420, id(co2).get_raw_state());
 
@@ -1136,7 +1135,11 @@ script:
           char buf[160];
           int n;
           if (id(co2_frc_step) == 3) {
-            n = snprintf(buf, sizeof(buf), "Calibrated to %d ppm (was %.0f ppm)", target, before);
+            if (std::isnan(before)) {
+              n = snprintf(buf, sizeof(buf), "Calibrated to %d ppm", target);
+            } else {
+              n = snprintf(buf, sizeof(buf), "Calibrated to %d ppm (was %.0f ppm)", target, before);
+            }
           } else if (id(co2_frc_step) == 0) {
             n = snprintf(buf, sizeof(buf), "Not calibrated: the sensor did not stop measuring");
           } else if (id(co2_frc_step) == 1) {
