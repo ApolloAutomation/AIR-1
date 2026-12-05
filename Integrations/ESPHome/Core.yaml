@@ -1,20 +1,71 @@
 substitutions:
   name: apollo-air-1
-  version: "26.10.8.1"
+  version: "26.12.5.1"
   device_description: ${name} made by Apollo Automation - version ${version}.
+
+  # Reduced DB Reporting thresholds
+  reduced_reporting_heartbeat_ms: "3600000UL"
+  temperature_reporting_delta: "0.2"
+  humidity_reporting_delta: "2.0"
+  pressure_reporting_delta: "0.5"
+  pm_reporting_delta: "0.5"
+  voc_reporting_delta: "5.0"
+  co2_reporting_delta: "10.0"
+  co_reporting_delta: "1.0"
+  nitrogen_dioxide_reporting_delta: "0.05"
+  hydrogen_reporting_delta: "0.1"
+  ethanol_reporting_delta: "0.5"
+  methane_reporting_delta: "100.0"
+  ammonia_reporting_delta: "0.1"
+
+  # Sensor decimal places
+  temperature_decimal_places: "1"
+  humidity_decimal_places: "1"
+  pressure_decimal_places: "1"
+  pm_decimal_places: "1"
+  voc_decimal_places: "0"
+  aqi_decimal_places: "0"
+  co2_decimal_places: "0"
+  co_decimal_places: "1"
+  nox_decimal_places: "0"
+  nitrogen_dioxide_decimal_places: "2"
+  hydrogen_decimal_places: "1"
+  ethanol_decimal_places: "1"
+  methane_decimal_places: "0"
+  ammonia_decimal_places: "1"
+
   # Default OTA password. Override in your device YAML by re-declaring
   # `substitutions: { ota_password: !secret <name>_ota_password }` so each
   # device on your network uses a unique secret instead of the shared default.
   ota_password: "apolloautomation"
-  # Default update channel on first boot (no stored user choice yet, i.e. a
-  # fresh flash). The beta-channel builds override this to "Beta" (see
-  # Integrations/ESPHome/beta-channel/) so firmware obtained from the beta
-  # channel keeps tracking it instead of offering a stable "downgrade".
-  firmware_channel_default: "Stable"
+  # To use OTA encryption instead of the password, modify the packaged
+  # ESPHome OTA entry (id: ota_esphome) from your own device YAML instead of
+  # adding a second one. The OTA key is taken from a static
+  # `api: encryption: key:` in your device YAML (a key provisioned at runtime
+  # cannot be reused; set `ota` `encryption: key:` explicitly in that case).
+  # This takes two flashes:
+  #
+  #   # Flash 1: keep the password so the running firmware's password prompt
+  #   # can still be answered, and allow this one plaintext upload.
+  #   ota:
+  #     - id: !extend ota_esphome
+  #       encryption:
+  #         allow_plaintext_upload: true
+  #
+  #   # Flash 2: the device now accepts encrypted uploads; drop the password
+  #   # and the plaintext allowance.
+  #   ota:
+  #     - id: !extend ota_esphome
+  #       password: !remove
+  #       encryption: {}
+  #
+  # See https://esphome.io/components/ota/esphome/
+
   # Manifest URL bases. Stable = GitHub Pages (main branch builds).
   # Beta = rolling "beta-fw" pre-release assets (beta branch builds).
   stable_manifest_base: "https://apolloautomation.github.io/AIR-1"
   beta_manifest_base: "https://github.com/ApolloAutomation/AIR-1/releases/download/beta-fw"
+
   # Per-variant OTA manifest URLs. Core defaults to the unified (standard)
   # image; AIR-1_BLE.yaml overrides these so legacy BLE devices stay on the
   # firmware-ble manifest.
@@ -23,9 +74,15 @@ substitutions:
 
   # Bluetooth Proxy switch state on a device with no stored preference yet
   # (first boot after this switch was added, or after a factory reset). The
-  # unified image ships the proxy off; AIR-1_BLE.yaml overrides this to ON so
-  # legacy BLE devices keep proxying instead of going quiet after an update.
+  # unified image ships the proxy off. AIR-1_BLE.yaml overrides this to ON so
+  # legacy BLE devices keep proxying instead of going quiet after an update,
+  # and AIR-1_Factory.yaml does too so Improv-over-BLE setup has the radio.
   bluetooth_proxy_restore_mode: RESTORE_DEFAULT_OFF
+
+  # Off on every image so SEN55 Humidity keeps Stable's math. Setting
+  # RESTORE_DEFAULT_ON in your own config turns it on only on a device with
+  # no stored preference yet; otherwise turn the switch on once.
+  sen55_humidity_correction_restore_mode: RESTORE_DEFAULT_OFF
 
 esphome:
   # List form so package merging concatenates with each variant's own on_boot
@@ -34,24 +91,39 @@ esphome:
     - priority: -100
       then:
         - script.execute: apply_ota_source
-    # Re-apply the Bluetooth Proxy switch after all components set up, so BLE
-    # scanning matches the switch state restored from flash.
+    # Re-apply the Bluetooth Proxy switch after all components set up (also
+    # on every wake from deep sleep), so the BLE radio matches the switch
+    # state restored from flash: powered and scanning when on, powered down
+    # when off. Keep this: the switch restores before esp32_ble is set up, so
+    # its own ble.enable is ignored and this is what powers the radio (the
+    # Factory image's Improv-over-BLE setup depends on it).
     - priority: -300
       then:
         - if:
             condition:
               switch.is_on: bluetooth_proxy_switch
             then:
-              - esp32_ble_tracker.start_scan:
-                  continuous: true
+              - script.execute: bluetooth_proxy_on
             else:
-              - esp32_ble_tracker.stop_scan:
+              - script.execute: bluetooth_proxy_off
+
+packages:
+  # Physics-based Estimated Room Temperature/Humidity sensors and their
+  # tuning CONFIG numbers. Everything in it is disabled by default.
+  predicted_room: !include Predicted_Room.yaml
 
 esp32:
   variant: esp32c3
   flash_size: 4MB
   framework:
     type: esp-idf
+
+# The BLE stack starts powered down. The Bluetooth Proxy switch powers it up
+# (and starts scanning) only when the proxy is wanted, so a unit with the
+# proxy off does not carry the radio's power draw and self-heating.
+esp32_ble:
+  id: ble
+  enable_on_boot: false
 
 esp32_ble_tracker:
   id: ble_tracker
@@ -81,9 +153,9 @@ api:
             - binary_sensor.is_on: ota_mode
             - switch.is_on: prevent_sleep
         then:
-          - lambda: |- 
+          - lambda: |-
               ESP_LOGW("Apollo", "Preventing Deep Sleep Due To OTA Or Switch");
-              id(deep_sleep_1).prevent_deep_sleep(); 
+              id(deep_sleep_1).prevent_deep_sleep();
         else:
           - lambda: |-
               id(reportAllValues).execute();
@@ -113,11 +185,11 @@ globals:
   - id: cycleCounter
     type: int
     restore_value: no
-    initial_value: '0'
+    initial_value: "0"
   - id: button_press_timestamp
     restore_value: no
     type: uint32_t
-    initial_value: '0'
+    initial_value: "0"
   - id: runTest
     restore_value: yes
     type: bool
@@ -130,7 +202,26 @@ globals:
     restore_value: no
     type: bool
     initial_value: "false"
-
+  # The last four CO2 readings, newest first, for the "Calibrate CO2" button's check, and when they came (millis())
+  - id: co2_recent
+    type: std::array<float, 4>
+    restore_value: no
+    initial_value: std::array<float, 4>{NAN, NAN, NAN, NAN}
+  - id: co2_recent_ms
+    type: std::array<uint32_t, 4>
+    restore_value: no
+    initial_value: std::array<uint32_t, 4>{}
+  # How far co2_forced_calibration got: 0 the measurement did not stop, 1 stopped, 2 target sent, 3 target taken,
+  # 4 target refused (the sensor answered 0xFFFF)
+  - id: co2_frc_step
+    type: int
+    restore_value: no
+    initial_value: "0"
+  # Whether the CO2 measurement runs again after co2_forced_calibration
+  - id: co2_measuring
+    type: bool
+    restore_value: no
+    initial_value: "true"
 
 i2c:
   sda: GPIO1
@@ -195,10 +286,26 @@ number:
     min_value: -100.0
     max_value: 100.0
     entity_category: "CONFIG"
+    device_class: "pressure"
     unit_of_measurement: "hPa"
     optimistic: true
     update_interval: never
     step: 0.1
+    mode: box
+
+  - platform: template
+    name: "CO2 Calibration Target"
+    id: co2_calibration_target
+    icon: mdi:molecule-co2
+    restore_value: true
+    initial_value: 420
+    min_value: 400
+    max_value: 2000
+    entity_category: "CONFIG"
+    unit_of_measurement: "ppm"
+    optimistic: true
+    update_interval: never
+    step: 1
     mode: box
 
   - platform: template
@@ -219,67 +326,76 @@ number:
       then:
         - lambda: |-
             id(deep_sleep_1).set_sleep_duration(x * 60 * 1000);
-    
 
 binary_sensor:
   - platform: status
     name: Online
     id: ink_ha_connected
   - platform: gpio
-    pin: 
+    pin:
       number: GPIO9
       inverted: true
       mode:
         input: true
         pullup: true
       ignore_strapping_warning: true
-    id: reset_button  
+    id: reset_button
     on_press:
       then:
         - lambda: |-
-            id(button_press_timestamp) = millis();    
+            id(button_press_timestamp) = millis();
     on_release:
       then:
-        - lambda: |-
-            if (millis() - id(button_press_timestamp) >= 10000) {
-              id(prevent_sleep).turn_on();
-              id(factory_reset_switch).turn_on();
-            }
-            else if (millis() - id(button_press_timestamp) >= 3000) {
-              //Turn Prevent Sleep On
-              id(prevent_sleep).turn_on();
-              //Prevent Sleep
-              id(deep_sleep_1).prevent_deep_sleep();
-            }
-            else {
-              // StatusCheck
-              id(statusCheck).execute();
-              delay(3000);
-              id(testCycleCount) = 0;
-              id(runTest) = true;
-              id(testScript).execute();
-            }
+        - if:
+            condition:
+              lambda: "return millis() - id(button_press_timestamp) >= 10000;"
+            then:
+              - lambda: |-
+                  id(prevent_sleep).turn_on();
+                  id(factory_reset_switch).turn_on();
+            else:
+              - if:
+                  condition:
+                    lambda: "return millis() - id(button_press_timestamp) >= 3000;"
+                  then:
+                    - lambda: |-
+                        //Turn Prevent Sleep On
+                        id(prevent_sleep).turn_on();
+                        //Prevent Sleep
+                        id(deep_sleep_1).prevent_deep_sleep();
+                  else:
+                    # StatusCheck, then the self-test. Wait for statusCheck so the
+                    # self-test colour doesn't cut off the status colour, and use
+                    # a delay action: a blocking delay() would stall the main loop.
+                    - script.execute: statusCheck
+                    - script.wait: statusCheck
+                    - delay: 3s
+                    - lambda: |-
+                        id(testCycleCount) = 0;
+                        id(runTest) = true;
+                    - script.execute: testScript
   - platform: homeassistant
     name: "OTA Mode"
     id: ota_mode
     entity_id: input_boolean.apollo_ota_mode
     on_press:
       then:
-        - lambda: |- 
+        - lambda: |-
             id(deep_sleep_1).prevent_deep_sleep();
-    on_release:  
+    on_release:
       then:
         - if:
             condition:
               switch.is_off: prevent_sleep
             then:
-              - lambda: |- 
+              - lambda: |-
                   id(deep_sleep_1).allow_deep_sleep();
 
 sensor:
   - platform: internal_temperature
     name: "ESP Temperature"
     id: sys_esp_temperature
+    device_class: "temperature"
 
   - platform: uptime
     name: Uptime
@@ -289,74 +405,175 @@ sensor:
   - platform: wifi_signal
     name: RSSI
     id: wifi_signal_db
+    device_class: "signal_strength"
     update_interval: 60s
     entity_category: "diagnostic"
 
   - platform: scd4x
     id: scd40
-    co2:
-      name: "CO2"
-      id: "co2"
-      on_value:
-        - if:
-            condition:
-              lambda: 'return id(air_quality_led_source).current_option() == "CO2";'
-            then:
-              - script.execute: update_air_quality_led
     automatic_self_calibration: true
     update_interval: 60s
     measurement_mode: "periodic"
     i2c_id: bus_a
     ambient_pressure_compensation_source: dps310pressure
+    co2:
+      name: "CO2"
+      id: "co2"
+      device_class: "carbon_dioxide"
+      accuracy_decimals: ${co2_decimal_places}
+      filters:
+        - !include { file: reduce_filter.yaml, vars: { delta: "${co2_reporting_delta}" } }
+      # Raw readings, before the Reduce DB Reporting filter: the LED and the "Calibrate CO2" button need every 60 s reading
+      on_raw_value:
+        - if:
+            condition:
+              lambda: 'return id(air_quality_led_source).current_option() == "CO2";'
+            then:
+              - script.execute: update_air_quality_led
+        - lambda: |-
+            auto &r = id(co2_recent);
+            auto &t = id(co2_recent_ms);
+            uint32_t now = millis();
+            // A reading every 60 s; a gap of more than 90 s (a missed reading) breaks the steady window
+            if (!std::isnan(r[0]) && now - t[0] > 90000) r.fill(NAN);
+            for (int i = 3; i > 0; i--) {
+              r[i] = r[i - 1];
+              t[i] = t[i - 1];
+            }
+            r[0] = x;
+            t[0] = now;
 
   - platform: dps310
     id: dps_310
+    i2c_id: bus_a
+    update_interval: 30s
     pressure:
       name: "DPS310 Pressure"
       id: dps310pressure
+      device_class: "atmospheric_pressure"
+      accuracy_decimals: ${pressure_decimal_places}
       filters:
         - lambda: |-
-            float offset = id(dps310_pressure_offset).state;
+            const float offset = id(dps310_pressure_offset).state;
             return isnan(offset) ? x : x + offset;
+        - !include { file: reduce_filter.yaml, vars: { delta: "${pressure_reporting_delta}" } }
     temperature:
       id: dps310temperature
-    update_interval: 30s
-    i2c_id: bus_a
+      accuracy_decimals: ${temperature_decimal_places}
+      filters:
+        - !include { file: reduce_filter.yaml, vars: { delta: "${temperature_reporting_delta}" } }
 
   - platform: sen5x
     id: sen55
     pm_1_0:
       name: "PM <1µm Weight concentration"
       id: pm_1_0
-      accuracy_decimals: 1
+      device_class: "pm1"
+      accuracy_decimals: ${pm_decimal_places}
+      filters:
+        - !include { file: reduce_filter.yaml, vars: { delta: "${pm_reporting_delta}" } }
     pm_2_5:
       name: "PM <2.5µm Weight concentration"
       id: pm_2_5
-      accuracy_decimals: 1
+      device_class: "pm25"
+      accuracy_decimals: ${pm_decimal_places}
+      filters:
+        - !include { file: reduce_filter.yaml, vars: { delta: "${pm_reporting_delta}" } }
     pm_4_0:
       name: "PM <4µm Weight concentration"
       id: pm_4_0
-      accuracy_decimals: 1
+      device_class: "pm4"
+      accuracy_decimals: ${pm_decimal_places}
+      filters:
+        - !include { file: reduce_filter.yaml, vars: { delta: "${pm_reporting_delta}" } }
     pm_10_0:
       name: "PM <10µm Weight concentration"
       id: pm_10_0
-      accuracy_decimals: 1
+      device_class: "pm10"
+      accuracy_decimals: ${pm_decimal_places}
+      filters:
+        - !include { file: reduce_filter.yaml, vars: { delta: "${pm_reporting_delta}" } }
     temperature:
       name: "SEN55 Temperature"
       id: sen55_temperature
+      device_class: "temperature"
+      accuracy_decimals: ${temperature_decimal_places}
       filters:
+        # Warm-up: the first readings after power-up are off while the SEN55
+        # and enclosure settle, so drop them for the first 3 minutes (the same
+        # window the Estimated Room sensors wait out). Only while deep sleep is
+        # prevented: a sleeping unit is awake ~2 minutes per cycle and would
+        # otherwise never report.
+        - lambda: |-
+            static bool warmed_up = false;
+            if (!warmed_up) {
+              if (millis() >= 180000) {
+                warmed_up = true;
+              } else if (id(prevent_sleep).state || id(ota_mode).state) {
+                return {};
+              }
+            }
+            return x;
         - lambda: return x - id(sen55_temperature_offset).state;
-      accuracy_decimals: 1
+        - !include { file: reduce_filter.yaml, vars: { delta: "${temperature_reporting_delta}" } }
     humidity:
       name: "SEN55 Humidity"
       id: sen55_humidity
+      device_class: "humidity"
+      accuracy_decimals: ${humidity_decimal_places}
       filters:
-        - lambda: return x - id(sen55_humidity_offset).state;
-      accuracy_decimals: 1
+        # Warm-up: the first readings after power-up are off while the SEN55
+        # and enclosure settle, so drop them for the first 3 minutes (the same
+        # window the Estimated Room sensors wait out). Only while deep sleep is
+        # prevented: a sleeping unit is awake ~2 minutes per cycle and would
+        # otherwise never report.
+        - lambda: |-
+            static bool warmed_up = false;
+            if (!warmed_up) {
+              if (millis() >= 180000) {
+                warmed_up = true;
+              } else if (id(prevent_sleep).state || id(ota_mode).state) {
+                return {};
+              }
+            }
+            return x;
+        # The temperature offset models enclosure self-heating, so the air
+        # the SEN55 measures holds the same water vapour as the room but at a
+        # higher temperature. While "SEN55 Humidity Temperature Correction" is
+        # on, re-reference RH to the corrected temperature at constant vapour
+        # pressure (Magnus formula, same coefficients as Predicted_Room.yaml).
+        # Then apply the flat humidity offset and keep the result in 0-100 %.
+        # Uses the unfiltered SEN55 temperature: sen5x publishes temperature
+        # before humidity in each read, so it is from the same sample.
+        - lambda: |-
+            float rh = x;
+            const float t_raw = id(sen55_temperature).get_raw_state();
+            const float t_off = id(sen55_temperature_offset).state;
+            if (id(sen55_humidity_correction).state && !std::isnan(rh) && !std::isnan(t_raw) && !std::isnan(t_off)) {
+              const float t_room = t_raw - t_off;
+              const float mag_raw = expf((17.625f * t_raw) / (243.04f + t_raw));
+              const float mag_room = expf((17.625f * t_room) / (243.04f + t_room));
+              rh = rh * (mag_raw / mag_room);
+            }
+            const float rh_off = id(sen55_humidity_offset).state;
+            if (!std::isnan(rh_off)) {
+              rh -= rh_off;
+            }
+            if (rh > 100.0f) {
+              rh = 100.0f;
+            } else if (rh < 0.0f) {
+              rh = 0.0f;
+            }
+            return rh;
+        - !include { file: reduce_filter.yaml, vars: { delta: "${humidity_reporting_delta}" } }
     voc_index:
       name: "SEN55 VOC"
       id: sen55_voc
-      on_value:
+      accuracy_decimals: ${voc_decimal_places}
+      filters:
+        - !include { file: reduce_filter.yaml, vars: { delta: "${voc_reporting_delta}" } }
+      # Raw readings keep the LED live under Reduce DB Reporting
+      on_raw_value:
         - if:
             condition:
               lambda: 'return id(air_quality_led_source).current_option() == "VOC Index";'
@@ -373,6 +590,7 @@ sensor:
     nox_index:
       name: "SEN55 NOX"
       id: sen55_nox
+      accuracy_decimals: ${nox_decimal_places}
     acceleration_mode: low
     store_baseline: true
     # Some units misreport SEN54 on the product name register even though the
@@ -386,41 +604,53 @@ sensor:
     name: "PM 0.3 To 1 µm"
     id: pm0_3_to_1
     disabled_by_default: true
-    lambda: return id(pm_1_0).state;
+    lambda: return id(pm_1_0).get_raw_state();
     unit_of_measurement: "µg/m³"
     state_class: measurement
     icon: mdi:air-filter
+    accuracy_decimals: ${pm_decimal_places}
     update_interval: 10s
-  
+    filters:
+      - !include { file: reduce_filter.yaml, vars: { delta: "${pm_reporting_delta}" } }
+
   - platform: template
     name: "PM 1 To 2.5 µm"
     id: pm1_to_2_5
     disabled_by_default: true
-    lambda: return std::max(0.0f, id(pm_2_5).state - id(pm_1_0).state);
+    lambda: return std::max(0.0f, id(pm_2_5).get_raw_state() - id(pm_1_0).get_raw_state());
     unit_of_measurement: "µg/m³"
     state_class: measurement
     icon: mdi:air-filter
+    accuracy_decimals: ${pm_decimal_places}
     update_interval: 10s
-  
+    filters:
+      - !include { file: reduce_filter.yaml, vars: { delta: "${pm_reporting_delta}" } }
+
   - platform: template
     name: "PM 2.5 To 4 µm"
     id: pm2_5_to_4
     disabled_by_default: true
-    lambda: return std::max(0.0f, id(pm_4_0).state - id(pm_2_5).state);
+    lambda: return std::max(0.0f, id(pm_4_0).get_raw_state() - id(pm_2_5).get_raw_state());
     unit_of_measurement: "µg/m³"
     state_class: measurement
     icon: mdi:air-filter
+    accuracy_decimals: ${pm_decimal_places}
     update_interval: 10s
+    filters:
+      - !include { file: reduce_filter.yaml, vars: { delta: "${pm_reporting_delta}" } }
 
   - platform: template
     name: "PM 4 To 10 µm"
     id: pm4_to_10
     disabled_by_default: true
-    lambda: return std::max(0.0f, id(pm_10_0).state - id(pm_4_0).state);
+    lambda: return std::max(0.0f, id(pm_10_0).get_raw_state() - id(pm_4_0).get_raw_state());
     unit_of_measurement: "µg/m³"
     state_class: measurement
     icon: mdi:air-filter
+    accuracy_decimals: ${pm_decimal_places}
     update_interval: 10s
+    filters:
+      - !include { file: reduce_filter.yaml, vars: { delta: "${pm_reporting_delta}" } }
 
   - platform: aqi
     name: "NowCast AQI"
@@ -428,7 +658,8 @@ sensor:
     pm_2_5: pm_2_5
     pm_10_0: pm_10_0
     calculation_type: AQI
-    device_class: aqi
+    device_class: "aqi"
+    accuracy_decimals: ${aqi_decimal_places}
     on_value:
       - if:
           condition:
@@ -438,25 +669,44 @@ sensor:
 
   - platform: mics_4514
     id: mics4514
+    update_interval: 60s
     nitrogen_dioxide:
       name: Nitrogen Dioxide
       id: nitrogen_dioxide
+      accuracy_decimals: ${nitrogen_dioxide_decimal_places}
+      filters:
+        - !include { file: reduce_filter.yaml, vars: { delta: "${nitrogen_dioxide_reporting_delta}" } }
     carbon_monoxide:
       name: Carbon Monoxide
       id: carbon_monoxide
+      device_class: "carbon_monoxide"
+      accuracy_decimals: ${co_decimal_places}
+      filters:
+        - !include { file: reduce_filter.yaml, vars: { delta: "${co_reporting_delta}" } }
     hydrogen:
       name: Hydrogen
       id: hydrogen
+      accuracy_decimals: ${hydrogen_decimal_places}
+      filters:
+        - !include { file: reduce_filter.yaml, vars: { delta: "${hydrogen_reporting_delta}" } }
     ethanol:
       name: Ethanol
       id: ethanol
+      accuracy_decimals: ${ethanol_decimal_places}
+      filters:
+        - !include { file: reduce_filter.yaml, vars: { delta: "${ethanol_reporting_delta}" } }
     methane:
       name: Methane
       id: methane
+      accuracy_decimals: ${methane_decimal_places}
+      filters:
+        - !include { file: reduce_filter.yaml, vars: { delta: "${methane_reporting_delta}" } }
     ammonia:
       name: Ammonia
       id: ammonia
-    update_interval: 60s
+      accuracy_decimals: ${ammonia_decimal_places}
+      filters:
+        - !include { file: reduce_filter.yaml, vars: { delta: "${ammonia_reporting_delta}" } }
 
 light:
   - platform: esp32_rmt_led_strip
@@ -491,13 +741,48 @@ button:
     name: "Factory Reset ESP"
     id: factory_reset_all
 
+  # Forced recalibration to "CO2 Calibration Target", the CO2 the sensor sees right now (outdoor air at an open
+  # window, or a reference meter beside it). The sensor wants >3 minutes of steady air first, so the button only
+  # calibrates when the last four readings (3 minutes without a gap, the newest at most 90 s old) lie within 20 ppm
+  # of each other and within 100 ppm of the target; a press indoors by mistake changes nothing. "CO2 Calibration
+  # Result" says what happened, "Calibrated" only once the sensor answered that it took the target.
   - platform: template
-    name: "Calibrate SCD40 To 420ppm"
+    name: "Calibrate CO2"
     id: set_SCD40_calibrate
     on_press:
-      - scd4x.perform_forced_calibration:
-          value: 420
-          id: scd40
+      - lambda: |-
+          auto &r = id(co2_recent);
+          // A newest reading older than 90 s (the sensor stopped reporting) leaves no current history
+          if (millis() - id(co2_recent_ms)[0] > 90000) r.fill(NAN);
+          float target = id(co2_calibration_target).state;
+          float lo = 1e9f, hi = -1e9f, sum = 0.0f;
+          bool full = true;
+          for (float v : r) {
+            if (std::isnan(v)) { full = false; break; }
+            lo = std::min(lo, v); hi = std::max(hi, v); sum += v;
+          }
+          float mean = sum / 4.0f;
+          char buf[96];
+          if (id(co2_forced_calibration).is_running() || id(setCo2AutoCalibration).is_running()) {
+            snprintf(buf, sizeof(buf), "Not calibrated: the sensor is busy");
+          } else if (std::isnan(target)) {
+            snprintf(buf, sizeof(buf), "Not calibrated: no target");
+          } else if (!full || id(co2_recent_ms)[0] - id(co2_recent_ms)[3] < 170000) {
+            // four readings 60 s apart span 180 s; 170 s leaves room for the scheduler's jitter
+            snprintf(buf, sizeof(buf), "Not calibrated: less than 3 minutes of readings");
+          } else if (hi - lo > 20.0f) {
+            snprintf(buf, sizeof(buf), "Not calibrated: readings not steady (%.0f-%.0f ppm)", lo, hi);
+          } else if (fabsf(mean - target) > 100.0f) {
+            snprintf(buf, sizeof(buf), "Not calibrated: %.0f ppm is too far from %.0f ppm", mean, target);
+          } else {
+            // The outcome comes from the sensor's answer, about a second later (co2_forced_calibration); the next
+            // calibration needs three fresh minutes again
+            id(co2_forced_calibration).execute((int) lroundf(target), r[0]);
+            r.fill(NAN);
+            return;
+          }
+          ESP_LOGI("co2_calibration", "%s", buf);
+          id(co2_calibration_result).publish_state(buf);
 
   - platform: template
     name: "Clean SEN55"
@@ -516,13 +801,10 @@ button:
       - lambda: |-
           id(deep_sleep_1).prevent_deep_sleep();
       - delay: 3s
-      - script.execute: apply_ota_source
-      - script.wait: apply_ota_source
-      # The manifest fetch runs in its own task; give it a fixed window to land
-      # (update.is_available stays false for same-version switches).
-      - delay: 5s
-      - lambda: id(update_http_request).perform(true);
-      # Only reached if the update did not start (e.g. manifest unreachable).
+      - script.execute: install_selected_channel
+      - script.wait: install_selected_channel
+      # Reached after perform(true) has queued the flash, or when the script
+      # refused to install (no fresh manifest from the selected channel).
       # Re-arm deep sleep unless something else is holding the device awake.
       - if:
           condition:
@@ -534,23 +816,30 @@ button:
                 id(deep_sleep_1).allow_deep_sleep();
 
 text_sensor:
-    # Convert VOC Index To Text: 
-    # https://sensirion.com/media/documents/02232963/6294E043/Info_Note_VOC_Index.pdf
-    # https://sensirion.com/media/documents/ACD82D45/6294DFC0/Info_Note_Integration_VOC_NOx_Sensor.pdf
+  - platform: template
+    name: "CO2 Calibration Result"
+    id: co2_calibration_result
+    icon: mdi:molecule-co2
+    entity_category: "diagnostic"
+    update_interval: never
+
+  # Convert VOC Index To Text:
+  # https://sensirion.com/media/documents/02232963/6294E043/Info_Note_VOC_Index.pdf
+  # https://sensirion.com/media/documents/ACD82D45/6294DFC0/Info_Note_Integration_VOC_NOx_Sensor.pdf
   - platform: template
     name: "VOC Quality"
     id: voc_quality
     icon: mdi:air-filter
     lambda: |-
-      if (id(sen55_voc).state < 80) {
+      if (id(sen55_voc).get_raw_state() < 80) {
         return std::string("Improved");} 
-      else if (id(sen55_voc).state < 150) {
+      else if (id(sen55_voc).get_raw_state() < 150) {
         return std::string("Normal");} 
-      else if (id(sen55_voc).state < 250) {
+      else if (id(sen55_voc).get_raw_state() < 250) {
         return std::string("Abnormal");} 
-      else if (id(sen55_voc).state < 400) {
+      else if (id(sen55_voc).get_raw_state() < 400) {
         return std::string("Very abnormal");} 
-      else if (id(sen55_voc).state >= 400) {
+      else if (id(sen55_voc).get_raw_state() >= 400) {
         return std::string("Extremely abnormal");}
       else {
         return std::string("Unknown");}
@@ -574,6 +863,23 @@ switch:
   - platform: factory_reset
     id: factory_reset_switch
     internal: true
+
+  # Opt-in SEN55 humidity re-referencing for the temperature offset
+  - platform: template
+    name: "SEN55 Humidity Temperature Correction"
+    id: sen55_humidity_correction
+    icon: mdi:water-percent
+    restore_mode: ${sen55_humidity_correction_restore_mode}
+    optimistic: true
+    entity_category: "config"
+
+  - platform: template
+    name: "Reduce DB Reporting"
+    id: reduce_db_reporting
+    icon: mdi:database
+    restore_mode: RESTORE_DEFAULT_OFF
+    optimistic: true
+    entity_category: "config"
 
   - platform: template
     name: "Prevent Sleep"
@@ -620,11 +926,12 @@ switch:
     entity_category: "config"
     restore_mode: ${bluetooth_proxy_restore_mode}
     optimistic: true
+    # On: power up the BLE stack, then scan and proxy. Off: stop scanning and
+    # power the BLE stack down entirely (not just pause the scanner).
     on_turn_on:
-      - esp32_ble_tracker.start_scan:
-          continuous: true
+      - script.execute: bluetooth_proxy_on
     on_turn_off:
-      - esp32_ble_tracker.stop_scan:
+      - script.execute: bluetooth_proxy_off
 
 select:
   - platform: template
@@ -650,12 +957,37 @@ select:
     options:
       - "Stable"
       - "Beta"
-    initial_option: "${firmware_channel_default}"
+    initial_option: "Stable"
     on_value:
       then:
         - script.execute: apply_ota_source
 
 script:
+  - id: bluetooth_proxy_on
+    mode: restart
+    then:
+      - ble.enable:
+      # ble.enable only requests the stack; wait until it is up so the scan
+      # start is not rejected. The tracker also resumes continuous scanning on
+      # its own once the stack is active, so a timeout here is harmless.
+      - wait_until:
+          condition:
+            ble.enabled:
+          timeout: 10s
+      - esp32_ble_tracker.start_scan:
+          continuous: true
+
+  - id: bluetooth_proxy_off
+    mode: restart
+    then:
+      # Cancel a turn-on still waiting for the stack so it cannot start a scan
+      # after the radio has been switched off.
+      - script.stop: bluetooth_proxy_on
+      # Always stop, even before the stack is up: this is what clears the
+      # tracker's continuous-scan flag. With nothing running it is a no-op.
+      - esp32_ble_tracker.stop_scan:
+      - ble.disable:
+
   - id: apply_ota_source
     # Sets the OTA manifest URL from the Firmware Channel select (Stable/Beta).
     # The manifest base is per-variant (ota_*_manifest substitutions) so legacy
@@ -667,6 +999,59 @@ script:
           ESP_LOGI("firmware", "OTA manifest set to: %s", url);
           id(update_http_request).set_source_url(url);
       - component.update: update_http_request
+
+  # The update component drops a check requested while another one is running,
+  # so keep asking until install_selected_channel has what it needs.
+  - id: request_channel_manifest
+    mode: restart
+    then:
+      - repeat:
+          count: 4
+          then:
+            - script.execute: apply_ota_source
+            - script.wait: apply_ota_source
+            - delay: 5s
+
+  # Forced install, but only of a manifest fetched after this press from the
+  # selected channel. mode single: a second press while this runs is ignored.
+  - id: install_selected_channel
+    mode: single
+    then:
+      # Mark the cached firmware URL as old. Only a successful check replaces it.
+      - lambda: |-
+          std::string &fw = const_cast<std::string &>(id(update_http_request).update_info.firmware_url);
+          if (fw.rfind('!', 0) != 0) fw.insert(0, "!");
+      - script.execute: request_channel_manifest
+      # Wait for a check without error whose firmware sits in the directory of
+      # the selected channel's manifest (relative Pages paths are merged with
+      # it, beta paths are release-asset URLs in the same directory).
+      - wait_until:
+          timeout: 20s
+          condition:
+            lambda: |-
+              const char *src = id(update_http_request).get_source_url();
+              const size_t dir = strrchr(src, '/') - src + 1;
+              return !id(update_http_request).status_has_error() &&
+                     strncmp(id(update_http_request).update_info.firmware_url.c_str(), src, dir) == 0;
+      - script.stop: request_channel_manifest
+      - lambda: |-
+          std::string &fw = const_cast<std::string &>(id(update_http_request).update_info.firmware_url);
+          const char *src = id(update_http_request).get_source_url();
+          const size_t dir = strrchr(src, '/') - src + 1;
+          const bool err = id(update_http_request).status_has_error();
+          const char *why = nullptr;
+          if (fw.rfind('!', 0) == 0) {
+            why = err ? "the manifest check failed" : "no manifest arrived within 20s";
+            fw.erase(0, 1);  // put the old URL back for the update entity
+          } else if (err || strncmp(fw.c_str(), src, dir) != 0) {
+            why = "the manifest that arrived is not from the selected channel";
+          }
+          if (why != nullptr) {
+            ESP_LOGW("firmware", "Firmware Update: %s (%s); not installing", why, src);
+            return;
+          }
+          ESP_LOGI("firmware", "Installing %s", fw.c_str());
+          id(update_http_request).perform(true);
 
   - id: setCo2AutoCalibration
     mode: restart
@@ -681,6 +1066,8 @@ script:
             lambda: "return millis() < 20000;"
           then:
             - delay: 20s
+      #Not while a forced calibration stops and restarts the measurement
+      - script.wait: co2_forced_calibration
       #The sensor only accepts the ASC command while idle, so stop periodic
       #measurement first, then restart it. Same sequence the component uses
       #for forced calibration.
@@ -698,9 +1085,90 @@ script:
       - lambda: |-
           id(scd40).write_command((uint16_t) 0x21B1); //start periodic measurement
 
+  # The forced recalibration the "Calibrate CO2" button starts. It runs here rather than through the scd4x
+  # component's perform_forced_calibration(), which does not read the sensor's answer: stop the periodic measurement,
+  # send the target (0x362F) only if that worked, read the correction 400 ms later (0xFFFF: refused), start the
+  # measurement again, as in the SCD4x datasheet, and report only once the sensor measures again.
+  - id: co2_forced_calibration
+    mode: single
+    parameters:
+      target: int
+      before: float
+    then:
+      # no reading of the component in between, whose answer would take the correction's place
+      - component.suspend: scd40
+      - lambda: |-
+          id(co2_measuring) = false;
+          id(co2_frc_step) = id(scd40).write_command((uint16_t) 0x3F86) ? 1 : 0; //stop periodic measurement
+          if (id(co2_frc_step) == 0) ESP_LOGE("co2_calibration", "Could not stop the CO2 measurement");
+      # The sensor takes the target only while idle
+      - if:
+          condition:
+            lambda: "return id(co2_frc_step) == 1;"
+          then:
+            - delay: 500ms
+            - lambda: |-
+                if (id(scd40).write_command((uint16_t) 0x362F, (uint16_t) target)) id(co2_frc_step) = 2;
+            - delay: 400ms
+            - lambda: |-
+                uint16_t answer = 0xFFFF;
+                if (id(co2_frc_step) == 2 && id(scd40).read_data(answer)) {
+                  id(co2_frc_step) = answer != 0xFFFF ? 3 : 4;
+                  if (answer != 0xFFFF) ESP_LOGI("co2_calibration", "Correction %d ppm", (int) answer - 0x8000);
+                }
+      # Whatever the outcome, the measurement must run again, or the CO2 would stand still: start it and check that
+      # the sensor flags new data (every 5 s), up to five times
+      - repeat:
+          count: 5
+          then:
+            - if:
+                condition:
+                  lambda: "return !id(co2_measuring);"
+                then:
+                  - lambda: |-
+                      id(scd40).write_command((uint16_t) 0x21B1); //start periodic measurement (refused while running)
+                  - delay: 6s
+                  - lambda: |-
+                      uint16_t ready = 0;
+                      bool asked = id(scd40).write_command((uint16_t) 0xE4B8); //get data ready status
+                      delay(1);
+                      id(co2_measuring) = asked && id(scd40).read_data(ready) && (ready & 0x07FF) != 0;
+      - lambda: |-
+          char buf[160];
+          int n;
+          if (id(co2_frc_step) == 3) {
+            n = snprintf(buf, sizeof(buf), "Calibrated to %d ppm (was %.0f ppm)", target, before);
+          } else if (id(co2_frc_step) == 0) {
+            n = snprintf(buf, sizeof(buf), "Not calibrated: the sensor did not stop measuring");
+          } else if (id(co2_frc_step) == 1) {
+            n = snprintf(buf, sizeof(buf), "Not calibrated: the target did not reach the sensor");
+          } else if (id(co2_frc_step) == 2) {
+            // The target reached the sensor, so it may have taken it
+            n = snprintf(buf, sizeof(buf), "Calibration outcome unknown: the sensor's answer could not be read");
+          } else {
+            n = snprintf(buf, sizeof(buf), "Not calibrated: the sensor refused it");
+          }
+          if (!id(co2_measuring)) {
+            snprintf(buf + n, sizeof(buf) - n, "; the measurement did not restart, restarting the device");
+            ESP_LOGE("co2_calibration", "%s", buf);
+          } else if (id(co2_frc_step) == 3) {
+            ESP_LOGI("co2_calibration", "%s", buf);
+          } else {
+            ESP_LOGW("co2_calibration", "%s", buf);
+          }
+          id(co2_calibration_result).publish_state(buf);
+      - component.resume: scd40
+      # The last way to get the measurement going: the scd4x component starts it at boot
+      - if:
+          condition:
+            lambda: "return !id(co2_measuring);"
+          then:
+            - delay: 5s
+            - lambda: "App.safe_reboot();"
+
   - id: testScript
     then:
-      if: 
+      if:
         condition:
           - lambda: "return id(runTest) == true;"
         then:
@@ -719,7 +1187,7 @@ script:
                             - lambda: "return id(dps310pressure).state > 800 && id(dps310pressure).state < 1200;"
                           then:
                             - lambda: "id(dps310Passed) = true;"
-              
+
                 - if:
                     condition:
                       - lambda: "return id(dps310Passed);"
@@ -728,7 +1196,7 @@ script:
                 - lambda: "id(runTest) = false;"
                 - delay: 1s
                 - lambda: "id(testCycleCount) += 1;"
-          
+
           #Check If Test Passed To Trigger Lights
           - if:
               condition:
@@ -748,7 +1216,7 @@ script:
                     blue: 0%
                 - light.turn_off:
                     id: rgb_light
-                
+
               else:
                 - lambda: "id(runTest) = false;"
                 - light.turn_on:
@@ -771,10 +1239,10 @@ script:
     then:
       - if:
           condition:
-            - lambda: 'return id(ink_ha_connected).state;'
+            - lambda: "return id(ink_ha_connected).state;"
           then:
             - logger.log: "Apollo Automation: Connected To HA"
-            - light.turn_on: 
+            - light.turn_on:
                 id: rgb_light
                 brightness: 100%
                 red: 0%
@@ -786,7 +1254,7 @@ script:
                   - wifi.connected
                 then:
                   - logger.log: "Apollo Automation: Connected To Wifi"
-                  - light.turn_on: 
+                  - light.turn_on:
                       id: rgb_light
                       brightness: 100%
                       red: 0%
@@ -794,7 +1262,7 @@ script:
                       blue: 0%
                 else:
                   - logger.log: "Apollo Automation: Not Connected To Wifi"
-                  - light.turn_on: 
+                  - light.turn_on:
                       id: rgb_light
                       brightness: 100%
                       red: 100%
@@ -857,7 +1325,7 @@ script:
             else if (x <= 300)  band = 4;
             else                band = 5;
           } else if (src == "CO2") {                 // ppm, SCD40
-            const float x = id(co2).state;
+            const float x = id(co2).get_raw_state();
             if (isnan(x)) { id(rgb_light).turn_off().perform(); return; }  // no sample yet (e.g. missing module); clear stale color
             if      (x <= 800)  band = 0;
             else if (x <= 1000) band = 1;
@@ -866,7 +1334,7 @@ script:
             else if (x <= 2500) band = 4;
             else                band = 5;
           } else if (src == "VOC Index") {           // Sensirion VOC index (matches "VOC Quality" text sensor)
-            const float x = id(sen55_voc).state;
+            const float x = id(sen55_voc).get_raw_state();
             if (isnan(x)) { id(rgb_light).turn_off().perform(); return; }  // no sample yet (e.g. missing module); clear stale color
             if      (x < 80)    band = 0;
             else if (x < 150)   band = 1;
