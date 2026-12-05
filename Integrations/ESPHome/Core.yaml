@@ -26,13 +26,13 @@ substitutions:
   voc_decimal_places: "0"
   aqi_decimal_places: "0"
   co2_decimal_places: "0"
-  co_decimal_places: "2"
+  co_decimal_places: "1"
   nox_decimal_places: "0"
   nitrogen_dioxide_decimal_places: "2"
-  hydrogen_decimal_places: "2"
-  ethanol_decimal_places: "2"
-  methane_decimal_places: "2"
-  ammonia_decimal_places: "2"
+  hydrogen_decimal_places: "1"
+  ethanol_decimal_places: "1"
+  methane_decimal_places: "0"
+  ammonia_decimal_places: "1"
 
   # Default OTA password. Override in your device YAML by re-declaring
   # `substitutions: { ota_password: !secret <name>_ota_password }` so each
