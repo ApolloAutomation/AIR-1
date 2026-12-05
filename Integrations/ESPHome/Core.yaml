@@ -1,6 +1,6 @@
 substitutions:
   name: apollo-air-1
-  version: "26.11.17.1"
+  version: "26.12.3.1"
   device_description: ${name} made by Apollo Automation - version ${version}.
 
   # Reduced DB Reporting thresholds
@@ -418,14 +418,13 @@ sensor:
       accuracy_decimals: ${co2_decimal_places}
       filters:
         - !include { file: reduce_filter.yaml, vars: { delta: "${co2_reporting_delta}" } }
-      on_value:
+      # Raw readings, before the Reduce DB Reporting filter: the LED and the "Calibrate CO2" button need every 60 s reading
+      on_raw_value:
         - if:
             condition:
               lambda: 'return id(air_quality_led_source).current_option() == "CO2";'
             then:
               - script.execute: update_air_quality_led
-      # Raw readings, before the Reduce DB Reporting filter: the "Calibrate CO2" button needs every 60 s reading
-      on_raw_value:
         - lambda: |-
             auto &r = id(co2_recent);
             auto &t = id(co2_recent_ms);
@@ -567,7 +566,8 @@ sensor:
       accuracy_decimals: ${voc_decimal_places}
       filters:
         - !include { file: reduce_filter.yaml, vars: { delta: "${voc_reporting_delta}" } }
-      on_value:
+      # Raw readings keep the LED live under Reduce DB Reporting
+      on_raw_value:
         - if:
             condition:
               lambda: 'return id(air_quality_led_source).current_option() == "VOC Index";'
@@ -598,7 +598,7 @@ sensor:
     name: "PM 0.3 To 1 µm"
     id: pm0_3_to_1
     disabled_by_default: true
-    lambda: return id(pm_1_0).state;
+    lambda: return id(pm_1_0).get_raw_state();
     unit_of_measurement: "µg/m³"
     state_class: measurement
     icon: mdi:air-filter
@@ -611,7 +611,7 @@ sensor:
     name: "PM 1 To 2.5 µm"
     id: pm1_to_2_5
     disabled_by_default: true
-    lambda: return std::max(0.0f, id(pm_2_5).state - id(pm_1_0).state);
+    lambda: return std::max(0.0f, id(pm_2_5).get_raw_state() - id(pm_1_0).get_raw_state());
     unit_of_measurement: "µg/m³"
     state_class: measurement
     icon: mdi:air-filter
@@ -624,7 +624,7 @@ sensor:
     name: "PM 2.5 To 4 µm"
     id: pm2_5_to_4
     disabled_by_default: true
-    lambda: return std::max(0.0f, id(pm_4_0).state - id(pm_2_5).state);
+    lambda: return std::max(0.0f, id(pm_4_0).get_raw_state() - id(pm_2_5).get_raw_state());
     unit_of_measurement: "µg/m³"
     state_class: measurement
     icon: mdi:air-filter
@@ -637,7 +637,7 @@ sensor:
     name: "PM 4 To 10 µm"
     id: pm4_to_10
     disabled_by_default: true
-    lambda: return std::max(0.0f, id(pm_10_0).state - id(pm_4_0).state);
+    lambda: return std::max(0.0f, id(pm_10_0).get_raw_state() - id(pm_4_0).get_raw_state());
     unit_of_measurement: "µg/m³"
     state_class: measurement
     icon: mdi:air-filter
@@ -667,7 +667,6 @@ sensor:
     nitrogen_dioxide:
       name: Nitrogen Dioxide
       id: nitrogen_dioxide
-      device_class: "nitrogen_dioxide"
       accuracy_decimals: ${nitrogen_dioxide_decimal_places}
       filters:
         - !include { file: reduce_filter.yaml, vars: { delta: "${nitrogen_dioxide_reporting_delta}" } }
@@ -826,15 +825,15 @@ text_sensor:
     id: voc_quality
     icon: mdi:air-filter
     lambda: |-
-      if (id(sen55_voc).state < 80) {
+      if (id(sen55_voc).get_raw_state() < 80) {
         return std::string("Improved");} 
-      else if (id(sen55_voc).state < 150) {
+      else if (id(sen55_voc).get_raw_state() < 150) {
         return std::string("Normal");} 
-      else if (id(sen55_voc).state < 250) {
+      else if (id(sen55_voc).get_raw_state() < 250) {
         return std::string("Abnormal");} 
-      else if (id(sen55_voc).state < 400) {
+      else if (id(sen55_voc).get_raw_state() < 400) {
         return std::string("Very abnormal");} 
-      else if (id(sen55_voc).state >= 400) {
+      else if (id(sen55_voc).get_raw_state() >= 400) {
         return std::string("Extremely abnormal");}
       else {
         return std::string("Unknown");}
@@ -1311,7 +1310,7 @@ script:
             else if (x <= 300)  band = 4;
             else                band = 5;
           } else if (src == "CO2") {                 // ppm, SCD40
-            const float x = id(co2).state;
+            const float x = id(co2).get_raw_state();
             if (isnan(x)) { id(rgb_light).turn_off().perform(); return; }  // no sample yet (e.g. missing module); clear stale color
             if      (x <= 800)  band = 0;
             else if (x <= 1000) band = 1;
@@ -1320,7 +1319,7 @@ script:
             else if (x <= 2500) band = 4;
             else                band = 5;
           } else if (src == "VOC Index") {           // Sensirion VOC index (matches "VOC Quality" text sensor)
-            const float x = id(sen55_voc).state;
+            const float x = id(sen55_voc).get_raw_state();
             if (isnan(x)) { id(rgb_light).turn_off().perform(); return; }  // no sample yet (e.g. missing module); clear stale color
             if      (x < 80)    band = 0;
             else if (x < 150)   band = 1;
