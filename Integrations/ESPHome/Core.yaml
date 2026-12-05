@@ -1,6 +1,6 @@
 substitutions:
   name: apollo-air-1
-  version: "26.12.3.1"
+  version: "26.12.5.1"
   device_description: ${name} made by Apollo Automation - version ${version}.
 
   # Reduced DB Reporting thresholds
@@ -78,6 +78,11 @@ substitutions:
   # legacy BLE devices keep proxying instead of going quiet after an update,
   # and AIR-1_Factory.yaml does too so Improv-over-BLE setup has the radio.
   bluetooth_proxy_restore_mode: RESTORE_DEFAULT_OFF
+
+  # Off on every image so SEN55 Humidity keeps Stable's math. Setting
+  # RESTORE_DEFAULT_ON in your own config turns it on only on a device with
+  # no stored preference yet; otherwise turn the switch on once.
+  sen55_humidity_correction_restore_mode: RESTORE_DEFAULT_OFF
 
 esphome:
   # List form so package merging concatenates with each variant's own on_boot
@@ -534,16 +539,17 @@ sensor:
             return x;
         # The temperature offset models enclosure self-heating, so the air
         # the SEN55 measures holds the same water vapour as the room but at a
-        # higher temperature. Re-reference RH to the corrected temperature at
-        # constant vapour pressure (Magnus formula, same coefficients as
-        # Predicted_Room.yaml), then apply the flat humidity offset.
+        # higher temperature. While "SEN55 Humidity Temperature Correction" is
+        # on, re-reference RH to the corrected temperature at constant vapour
+        # pressure (Magnus formula, same coefficients as Predicted_Room.yaml).
+        # Then apply the flat humidity offset and keep the result in 0-100 %.
         # Uses the unfiltered SEN55 temperature: sen5x publishes temperature
         # before humidity in each read, so it is from the same sample.
         - lambda: |-
             float rh = x;
             const float t_raw = id(sen55_temperature).get_raw_state();
             const float t_off = id(sen55_temperature_offset).state;
-            if (!std::isnan(rh) && !std::isnan(t_raw) && !std::isnan(t_off)) {
+            if (id(sen55_humidity_correction).state && !std::isnan(rh) && !std::isnan(t_raw) && !std::isnan(t_off)) {
               const float t_room = t_raw - t_off;
               const float mag_raw = expf((17.625f * t_raw) / (243.04f + t_raw));
               const float mag_room = expf((17.625f * t_room) / (243.04f + t_room));
@@ -857,6 +863,15 @@ switch:
   - platform: factory_reset
     id: factory_reset_switch
     internal: true
+
+  # Opt-in SEN55 humidity re-referencing for the temperature offset
+  - platform: template
+    name: "SEN55 Humidity Temperature Correction"
+    id: sen55_humidity_correction
+    icon: mdi:water-percent
+    restore_mode: ${sen55_humidity_correction_restore_mode}
+    optimistic: true
+    entity_category: "config"
 
   - platform: template
     name: "Reduce DB Reporting"
